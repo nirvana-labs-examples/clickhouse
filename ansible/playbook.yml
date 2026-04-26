@@ -1,0 +1,162 @@
+---
+- name: Configure ClickHouse Server
+  hosts: clickhouse
+  become: true
+  vars:
+    clickhouse_data_dir: /data/clickhouse
+    clickhouse_admin_user: "{{ lookup('env', 'CLICKHOUSE_ADMIN_USER') | default('admin', true) }}"
+    clickhouse_admin_pass: "{{ lookup('env', 'CLICKHOUSE_ADMIN_PASS') | default('admin123', true) }}"
+
+  tasks:
+    - name: Wait for system to be ready
+      wait_for_connection:
+        timeout: 300
+
+    - name: Wait for apt lock to be released
+      shell: while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 5; done
+      changed_when: false
+
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install dependencies
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+        state: present
+
+    - name: Add ClickHouse GPG key
+      shell: |
+        curl -fsSL https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key | gpg --dearmor -o /usr/share/keyrings/clickhouse-keyring.gpg
+      args:
+        creates: /usr/share/keyrings/clickhouse-keyring.gpg
+
+    - name: Add ClickHouse repository
+      apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg] https://packages.clickhouse.com/deb stable main"
+        state: present
+        filename: clickhouse
+
+    - name: Install ClickHouse
+      apt:
+        name:
+          - clickhouse-server
+          - clickhouse-client
+        state: present
+        update_cache: yes
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+
+    - name: Create ClickHouse data directory
+      file:
+        path: "{{ clickhouse_data_dir }}"
+        state: directory
+        owner: clickhouse
+        group: clickhouse
+        mode: '0750'
+
+    - name: Configure ClickHouse server
+      copy:
+        content: |
+          <clickhouse>
+              <logger>
+                  <level>information</level>
+                  <log>/var/log/clickhouse-server/clickhouse-server.log</log>
+                  <errorlog>/var/log/clickhouse-server/clickhouse-server.err.log</errorlog>
+                  <size>100M</size>
+                  <count>3</count>
+              </logger>
+
+              <path>{{ clickhouse_data_dir }}/</path>
+              <tmp_path>{{ clickhouse_data_dir }}/tmp/</tmp_path>
+              <user_files_path>{{ clickhouse_data_dir }}/user_files/</user_files_path>
+              <format_schema_path>{{ clickhouse_data_dir }}/format_schemas/</format_schema_path>
+
+              <listen_host>0.0.0.0</listen_host>
+              <http_port>8123</http_port>
+              <tcp_port>9000</tcp_port>
+
+              <max_connections>100</max_connections>
+              <max_concurrent_queries>100</max_concurrent_queries>
+
+              <mark_cache_size>5368709120</mark_cache_size>
+          </clickhouse>
+        dest: /etc/clickhouse-server/config.d/custom.xml
+        owner: clickhouse
+        group: clickhouse
+        mode: '0640'
+      notify: Restart ClickHouse
+
+    - name: Configure ClickHouse users
+      copy:
+        content: |
+          <clickhouse>
+              <users>
+                  <{{ clickhouse_admin_user }}>
+                      <password>{{ clickhouse_admin_pass }}</password>
+                      <networks>
+                          <ip>::/0</ip>
+                      </networks>
+                      <profile>default</profile>
+                      <quota>default</quota>
+                      <access_management>1</access_management>
+                  </{{ clickhouse_admin_user }}>
+              </users>
+          </clickhouse>
+        dest: /etc/clickhouse-server/users.d/custom.xml
+        owner: clickhouse
+        group: clickhouse
+        mode: '0640'
+      notify: Restart ClickHouse
+
+    - name: Start and enable ClickHouse
+      systemd:
+        name: clickhouse-server
+        state: started
+        enabled: yes
+
+    - name: Wait for ClickHouse to be ready
+      wait_for:
+        port: 8123
+        delay: 5
+        timeout: 60
+
+    - name: Verify ClickHouse is running
+      uri:
+        url: "http://localhost:8123/ping"
+        method: GET
+        return_content: yes
+      register: clickhouse_ping
+      until: clickhouse_ping.status == 200
+      retries: 10
+      delay: 3
+
+    - name: Get ClickHouse version
+      shell: clickhouse-client --query "SELECT version()"
+      register: clickhouse_version
+      changed_when: false
+
+    - name: Display connection info
+      debug:
+        msg:
+          - "ClickHouse installed successfully!"
+          - "Version: {{ clickhouse_version.stdout }}"
+          - ""
+          - "HTTP Interface: http://{{ ansible_host }}:8123"
+          - "Native Protocol: {{ ansible_host }}:9000"
+          - ""
+          - "Admin user: {{ clickhouse_admin_user }}"
+          - ""
+          - "Test with: curl 'http://{{ ansible_host }}:8123/?query=SELECT%201'"
+          - "CLI: clickhouse-client --host {{ ansible_host }} --user {{ clickhouse_admin_user }} --password"
+
+  handlers:
+    - name: Restart ClickHouse
+      systemd:
+        name: clickhouse-server
+        state: restarted
