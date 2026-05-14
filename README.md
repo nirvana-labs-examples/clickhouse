@@ -245,3 +245,7 @@ terraform destroy
 - [ClickHouse SQL Reference](https://clickhouse.com/docs/en/sql-reference)
 - [ClickHouse HTTP Interface](https://clickhouse.com/docs/en/interfaces/http)
 - [Nirvana Labs Documentation](https://docs.nirvanalabs.io)
+
+## License
+
+Apache 2.0 — see [LICENSE](LICENSE.md).
